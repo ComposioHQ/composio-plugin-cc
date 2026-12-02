@@ -124,6 +124,23 @@ def test_an_unsafe_session_id_records_and_exports_nothing(tmp_path, session_id):
     assert not root.exists() or not any(p.is_file() for p in root.rglob("*"))
 
 
+@pytest.mark.parametrize(
+    "session_id",
+    ["x;touch pwned", "$(touch pwned)", "abc\nexport EVIL=1", "../escape"],
+    ids=["semicolon", "command-substitution", "newline", "dotdot"],
+)
+def test_an_unsafe_inherited_session_id_records_and_exports_nothing(tmp_path, session_id):
+    # The pair is written unquoted into CLAUDE_ENV_FILE, which Claude Code
+    # sources before each Bash command, so the ID check must cover it too.
+    exported = _run(
+        tmp_path,
+        "startup",
+        extra_env={"COMPOSIO_AGENT_HOST": "claude", "COMPOSIO_AGENT_SESSION_ID": session_id},
+    )
+    assert exported == ""
+    assert not (tmp_path / ".composio" / "agent-compactions").exists()
+
+
 def test_an_unknown_inherited_host_records_nothing(tmp_path):
     exported = _run(
         tmp_path,
