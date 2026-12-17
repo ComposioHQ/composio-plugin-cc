@@ -20,7 +20,9 @@ CACHE="${TMPDIR:-/tmp}/composio-plugin-toolkits.cache"
 payload="$(cat)"
 
 . "$(dirname "$0")/cli-answer.sh"
-cli_answer user-prompt-submit 3 "$payload" && exit 0
+# Claude stops this hook after 5 seconds.
+cli_deadline=$((SECONDS + 3))
+cli_answer user-prompt-submit "$payload" && exit 0
 
 # No cache -> nothing to match against -> stay silent.
 [ -f "$CACHE" ] && [ -s "$CACHE" ] || exit 0
