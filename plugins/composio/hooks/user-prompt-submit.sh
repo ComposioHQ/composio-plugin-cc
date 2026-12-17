@@ -10,16 +10,20 @@
 # no aliases. If the cache is cold (CLI absent/offline, or the session just
 # started) there is no match and the hook is silent.
 #
-# Pure bash, no network, no composio call on this hot path. Always exits 0.
+# The Composio CLI answers first when it can (see cli-answer.sh). The match below is the
+# fallback: pure bash, no network. Always exits 0.
 
 set -u
 
 CACHE="${TMPDIR:-/tmp}/composio-plugin-toolkits.cache"
 
+payload="$(cat)"
+
+. "$(dirname "$0")/cli-answer.sh"
+cli_answer user-prompt-submit 3 "$payload" && exit 0
+
 # No cache -> nothing to match against -> stay silent.
 [ -f "$CACHE" ] && [ -s "$CACHE" ] || exit 0
-
-payload="$(cat)"
 
 # --- extract the prompt ----------------------------------------------------
 if command -v jq >/dev/null 2>&1; then

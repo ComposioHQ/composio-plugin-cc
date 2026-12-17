@@ -4,6 +4,7 @@ import os
 import shlex
 import stat
 import subprocess
+import time
 
 import pytest
 
@@ -83,7 +84,8 @@ class TestSessionStartHook:
         bindir = tmp_path / "bin"
         bindir.mkdir(exist_ok=True)
         script = bindir / "composio"
-        body = "#!/usr/bin/env bash\n"
+        # Like a CLI that stands by while this plugin is enabled, `internal hook` prints nothing.
+        body = '#!/usr/bin/env bash\n[ "$1" = internal ] && exit 0\n'
         if stdout:
             body += f"printf '%s\\n' {shlex.quote(stdout)}\n"
         if stderr:
@@ -143,6 +145,7 @@ class TestSessionStartHook:
         ]
         body = (
             "#!/usr/bin/env bash\n"
+            '[ "$1" = internal ] && exit 0\n'
             'if [ "$1" = "dev" ] && [ "$2" = "toolkits" ]; then\n'
             f"  cat <<'EOF'\n{json.dumps(toolkits)}\nEOF\n"
             "  exit 0\n"
@@ -179,6 +182,7 @@ class TestSessionStartHook:
         script = bindir / "composio"
         body = (
             "#!/usr/bin/env bash\n"
+            '[ "$1" = internal ] && exit 0\n'
             'if [ "$1" = "version" ]; then\n'
             f"  printf '%s\\n' {shlex.quote(version)}\n"
             "  exit 0\n"
@@ -275,7 +279,10 @@ class TestUserPromptSubmitHook:
     SCRIPT = HOOKS_ROOT / "user-prompt-submit.sh"
 
     def _run(self, tmp_path, prompt, cache=None):
-        env = dict(os.environ, TMPDIR=str(tmp_path))
+        # No `composio` on PATH, so the hook answers from the cache.
+        bindir = tmp_path / "emptybin"
+        bindir.mkdir(exist_ok=True)
+        env = dict(os.environ, TMPDIR=str(tmp_path), HOME=str(tmp_path), PATH=f"{bindir}:/usr/bin:/bin")
         if cache is not None:
             (tmp_path / "composio-plugin-toolkits.cache").write_text(cache)
         proc = subprocess.run(
@@ -336,3 +343,67 @@ class TestUserPromptSubmitHook:
         token = "zzzcustomtoolkit"
         out = self._run(tmp_path, f"please use {token} for this", cache=f"{token}\n")
         self._ctx(out)
+
+
+class TestCliAnswer:
+    """Both hooks print the Composio CLI's answer when it gives one, and their own output when the
+    CLI prints nothing, fails, outlives the time limit, or is missing."""
+
+    PAYLOAD = {"session_id": "chat-1", "prompt": "send a gmail"}
+
+    # What `composio internal hook` does in each case.
+    CLI = {
+        "answers": 'printf \'{"transport":"%s","args":"%s","stdin":\' "$COMPOSIO_HOOK_TRANSPORT" "$*"; cat; echo "}"',
+        "prints-nothing": "exit 0",
+        "fails": 'echo \'{"from":"cli"}\'; exit 1',
+        "slow": 'sleep 30; echo \'{"from":"cli"}\'',
+    }
+
+    # The hooks' own fallback output, and how long each waits for the CLI.
+    FALLBACK = {
+        "session-start.sh": ("SessionStart", "composio search", 5),
+        "user-prompt-submit.sh": ("UserPromptSubmit", "You mentioned an app", 3),
+    }
+
+    def _run(self, tmp_path, script, cli):
+        bindir = tmp_path / "bin"
+        bindir.mkdir()
+        if cli is not None:
+            fake = bindir / "composio"
+            fake.write_text(f'#!/usr/bin/env bash\nif [ "$1" = internal ]; then\n{self.CLI[cli]}\nfi\nexit 0\n')
+            fake.chmod(0o755)
+        (tmp_path / "composio-plugin-toolkits.cache").write_text("gmail\n")
+        env = dict(os.environ, TMPDIR=str(tmp_path), HOME=str(tmp_path), PATH=f"{bindir}:/usr/bin:/bin")
+        started = time.monotonic()
+        proc = subprocess.run(
+            ["bash", str(HOOKS_ROOT / script)],
+            input=json.dumps(self.PAYLOAD),
+            capture_output=True,
+            text=True,
+            timeout=20,
+            env=env,
+        )
+        assert proc.returncode == 0, proc.stderr
+        return proc.stdout, time.monotonic() - started
+
+    @pytest.mark.parametrize("script", ["session-start.sh", "user-prompt-submit.sh"])
+    def test_prints_the_cli_answer_unchanged(self, tmp_path, script):
+        out, _ = self._run(tmp_path, script, "answers")
+        event = script.removesuffix(".sh")
+        assert json.loads(out) == {
+            "transport": "plugin",
+            "args": f"internal hook {event} --host claude",
+            "stdin": self.PAYLOAD,
+        }
+
+    @pytest.mark.parametrize("script", ["session-start.sh", "user-prompt-submit.sh"])
+    @pytest.mark.parametrize("cli", [None, "prints-nothing", "fails", "slow"])
+    def test_answers_itself_without_a_cli_answer(self, tmp_path, script, cli):
+        out, elapsed = self._run(tmp_path, script, cli)
+        event, text, limit = self.FALLBACK[script]
+        data = json.loads(out)
+        assert data["hookSpecificOutput"]["hookEventName"] == event
+        assert text in data["hookSpecificOutput"]["additionalContext"]
+        if cli == "slow":
+            # The host stops the hook after 8 (SessionStart) or 5 (UserPromptSubmit) seconds.
+            assert limit <= elapsed < limit + 2, elapsed
