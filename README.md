@@ -100,6 +100,10 @@ Three small components; all tool logic lives in the `composio` CLI:
 Because capabilities ship in the CLI, `composio upgrade` keeps them current — no plugin update
 needed.
 
+Both hooks run `composio internal hook` and print the CLI's answer, so the CLI's hooks serve
+through this plugin and Claude gets one note per event. When the CLI is missing, too old to
+answer, or takes too long, the hooks give their own note instead.
+
 ## License
 
 MIT — see [LICENSE](./LICENSE).

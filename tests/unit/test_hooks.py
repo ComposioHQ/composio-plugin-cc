@@ -4,6 +4,7 @@ import os
 import shlex
 import stat
 import subprocess
+import time
 
 import pytest
 
@@ -83,7 +84,8 @@ class TestSessionStartHook:
         bindir = tmp_path / "bin"
         bindir.mkdir(exist_ok=True)
         script = bindir / "composio"
-        body = "#!/usr/bin/env bash\n"
+        # Like a CLI that stands by while this plugin is enabled, `internal hook` prints nothing.
+        body = '#!/usr/bin/env bash\n[ "$1" = internal ] && exit 0\n'
         if stdout:
             body += f"printf '%s\\n' {shlex.quote(stdout)}\n"
         if stderr:
@@ -143,6 +145,7 @@ class TestSessionStartHook:
         ]
         body = (
             "#!/usr/bin/env bash\n"
+            '[ "$1" = internal ] && exit 0\n'
             'if [ "$1" = "dev" ] && [ "$2" = "toolkits" ]; then\n'
             f"  cat <<'EOF'\n{json.dumps(toolkits)}\nEOF\n"
             "  exit 0\n"
@@ -179,6 +182,7 @@ class TestSessionStartHook:
         script = bindir / "composio"
         body = (
             "#!/usr/bin/env bash\n"
+            '[ "$1" = internal ] && exit 0\n'
             'if [ "$1" = "version" ]; then\n'
             f"  printf '%s\\n' {shlex.quote(version)}\n"
             "  exit 0\n"
@@ -275,7 +279,10 @@ class TestUserPromptSubmitHook:
     SCRIPT = HOOKS_ROOT / "user-prompt-submit.sh"
 
     def _run(self, tmp_path, prompt, cache=None):
-        env = dict(os.environ, TMPDIR=str(tmp_path))
+        # No `composio` on PATH, so the hook answers from the cache.
+        bindir = tmp_path / "emptybin"
+        bindir.mkdir(exist_ok=True)
+        env = dict(os.environ, TMPDIR=str(tmp_path), HOME=str(tmp_path), PATH=f"{bindir}:/usr/bin:/bin")
         if cache is not None:
             (tmp_path / "composio-plugin-toolkits.cache").write_text(cache)
         proc = subprocess.run(
@@ -336,3 +343,103 @@ class TestUserPromptSubmitHook:
         token = "zzzcustomtoolkit"
         out = self._run(tmp_path, f"please use {token} for this", cache=f"{token}\n")
         self._ctx(out)
+
+
+class TestCliAnswer:
+    """Both hooks print the Composio CLI's answer when it gives one, and their own output when the
+    CLI prints nothing, fails, outlives the deadline, or is missing. Either way the hook finishes
+    inside the host's time limit and leaves no process behind."""
+
+    PAYLOAD = {"session_id": "chat-1", "prompt": "send a gmail"}
+
+    # What the fake `composio` does. Only `internal hook` answers or fails, while a slow CLI is slow
+    # on every subcommand, the fallback's `whoami`, `version` and `dev toolkits list` included.
+    CLI = {
+        "answers": 'if [ "$1" = internal ]; then printf \'{"transport":"%s","args":"%s","stdin":\' "$COMPOSIO_HOOK_TRANSPORT" "$*"; cat; echo "}"; fi',
+        "prints-nothing": "",
+        "fails": 'if [ "$1" = internal ]; then echo \'{"from":"cli"}\'; exit 1; fi',
+        "slow": 'sleep 30; echo \'{"from":"cli"}\'',
+    }
+
+    # The hooks' own fallback output, how long each gives a slow CLI, and the host's time limit.
+    FALLBACK = {
+        "session-start.sh": ("SessionStart", "composio search", 5, 8),
+        "user-prompt-submit.sh": ("UserPromptSubmit", "You mentioned an app", 3, 5),
+    }
+
+    @staticmethod
+    def _live_processes_in_session(sid):
+        """Processes other than zombies in session `sid`, given a second to exit after a kill."""
+        deadline = time.monotonic() + 1
+        while True:
+            ps = subprocess.run(["ps", "-A", "-o", "pid=,stat="], capture_output=True, text=True)
+            live = []
+            for line in ps.stdout.splitlines():
+                pid, state = line.split()
+                try:
+                    if not state.startswith("Z") and os.getsid(int(pid)) == sid:
+                        live.append(int(pid))
+                except OSError:
+                    pass
+            if not live or time.monotonic() > deadline:
+                return live
+            time.sleep(0.05)
+
+    def _run(self, tmp_path, script, cli):
+        bindir = tmp_path / "bin"
+        bindir.mkdir()
+        if cli is not None:
+            fake = bindir / "composio"
+            fake.write_text(f"#!/usr/bin/env bash\n{self.CLI[cli]}\nexit 0\n")
+            fake.chmod(0o755)
+        (tmp_path / "composio-plugin-toolkits.cache").write_text("gmail\n")
+        # A release cache makes SessionStart's fallback ask the CLI for its version too.
+        (tmp_path / ".composio").mkdir()
+        (tmp_path / ".composio" / "update-check.json").write_text('{"latestVersion":"99.0.0"}')
+        env = dict(os.environ, TMPDIR=str(tmp_path), HOME=str(tmp_path), PATH=f"{bindir}:/usr/bin:/bin")
+        started = time.monotonic()
+        # A session of its own lets the test find every process the hook started.
+        proc = subprocess.Popen(
+            ["bash", str(HOOKS_ROOT / script)],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=env,
+            start_new_session=True,
+        )
+        try:
+            out, err = proc.communicate(json.dumps(self.PAYLOAD), timeout=20)
+            elapsed = time.monotonic() - started
+            left = self._live_processes_in_session(proc.pid)
+        finally:
+            proc.kill()
+            for pid in self._live_processes_in_session(proc.pid):
+                os.kill(pid, 9)
+        assert proc.returncode == 0, err
+        assert left == [], "the hook left processes running"
+        return out, elapsed
+
+    @pytest.mark.parametrize("script", ["session-start.sh", "user-prompt-submit.sh"])
+    def test_prints_the_cli_answer_unchanged(self, tmp_path, script):
+        out, _ = self._run(tmp_path, script, "answers")
+        event = script.removesuffix(".sh")
+        assert json.loads(out) == {
+            "transport": "plugin",
+            "args": f"internal hook {event} --host claude",
+            "stdin": self.PAYLOAD,
+        }
+
+    @pytest.mark.parametrize("script", ["session-start.sh", "user-prompt-submit.sh"])
+    @pytest.mark.parametrize("cli", [None, "prints-nothing", "fails", "slow"])
+    def test_answers_itself_without_a_cli_answer(self, tmp_path, script, cli):
+        out, elapsed = self._run(tmp_path, script, cli)
+        event, text, wait, limit = self.FALLBACK[script]
+        data = json.loads(out)
+        assert data["hookSpecificOutput"]["hookEventName"] == event
+        assert text in data["hookSpecificOutput"]["additionalContext"]
+        # Claude drops the output of a hook that outlives its limit. A second of margin covers a
+        # slow machine.
+        assert elapsed < limit - 1, elapsed
+        if cli == "slow":
+            assert elapsed >= wait, elapsed
